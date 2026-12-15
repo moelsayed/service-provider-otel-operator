@@ -276,12 +276,17 @@ func TestHelmReleaseStatus(t *testing.T) {
 		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse},
 		{Type: meta.StalledCondition, Status: metav1.ConditionTrue},
 	}
+	stalledBoom := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Message: "boom"},
+		{Type: meta.StalledCondition, Status: metav1.ConditionTrue},
+	}
 	tests := []struct {
 		name        string
 		ociRevision string
 		conditions  []metav1.Condition
 		digest      string
 		want        apiv1alpha1.InstancePhase
+		wantMessage string
 	}{
 		{name: "ready for the current chart", ociRevision: currentRevision, conditions: ready, digest: currentDigest, want: apiv1alpha1.Ready},
 		{name: "ready for the previous chart", ociRevision: currentRevision, conditions: ready, digest: previousDigest, want: apiv1alpha1.Pending},
@@ -289,6 +294,10 @@ func TestHelmReleaseStatus(t *testing.T) {
 		{name: "stalled on the previous chart", ociRevision: currentRevision, conditions: stalled, digest: previousDigest, want: apiv1alpha1.Pending},
 		{name: "OCIRepository without artifact keeps the verdict", conditions: stalled, digest: previousDigest, want: apiv1alpha1.Failed},
 		{name: "not ready", ociRevision: currentRevision, digest: currentDigest, want: apiv1alpha1.Pending},
+		{name: "ready for the current chart with a non-semver tag", ociRevision: "latest@sha256:current", conditions: ready, digest: "latest@sha256:current", want: apiv1alpha1.Ready},
+		{name: "ready for the previous chart with a non-semver tag", ociRevision: "latest@sha256:current", conditions: ready, digest: "latest@sha256:previous", want: apiv1alpha1.Pending},
+		{name: "stalled on the previous chart keeps Flux's message", ociRevision: currentRevision, conditions: stalledBoom, digest: previousDigest, want: apiv1alpha1.Pending, wantMessage: "boom"},
+		{name: "stalled before any attempt", ociRevision: currentRevision, conditions: stalledBoom, want: apiv1alpha1.Failed, wantMessage: "boom"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -302,6 +311,9 @@ func TestHelmReleaseStatus(t *testing.T) {
 			status := helmReleaseStatus(resources.NewManagedObject(repo, resources.ManagedObjectContext{}))(hr, apiv1alpha1.PlatformCluster)
 			if status.Phase != tt.want {
 				t.Fatalf("phase = %q, want %q", status.Phase, tt.want)
+			}
+			if !strings.Contains(status.Message, tt.wantMessage) {
+				t.Fatalf("message = %q, want it to contain %q", status.Message, tt.wantMessage)
 			}
 		})
 	}
@@ -340,6 +352,24 @@ func TestArtifactDigest(t *testing.T) {
 	} {
 		if got := artifactDigest(revision); got != want {
 			t.Fatalf("artifactDigest(%q) = %q, want %q", revision, got, want)
+		}
+	}
+}
+
+func TestAttemptedArtifact(t *testing.T) {
+	tests := []struct {
+		revision, lastAttempted string
+		want                    bool
+	}{
+		{revision: "3.0.0@sha256:a", lastAttempted: "sha256:a", want: true},
+		{revision: "latest@sha256:a", lastAttempted: "latest@sha256:a", want: true},
+		{revision: "sha256:a", lastAttempted: "sha256:a", want: true},
+		{revision: "latest@sha256:a", lastAttempted: "sha256:b", want: false},
+		{revision: "3.0.0@sha256:a", lastAttempted: "sha256:b", want: false},
+	}
+	for _, tt := range tests {
+		if got := attemptedArtifact(tt.lastAttempted, tt.revision); got != tt.want {
+			t.Errorf("attemptedArtifact(%q, %q) = %v, want %v", tt.lastAttempted, tt.revision, got, tt.want)
 		}
 	}
 }
