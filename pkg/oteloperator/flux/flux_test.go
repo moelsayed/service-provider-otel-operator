@@ -214,14 +214,16 @@ func TestFluxStatusUsesFluxConditionMessage(t *testing.T) {
 
 func TestFluxStatusPhases(t *testing.T) {
 	tests := []struct {
-		name       string
-		generation int64
-		conditions []metav1.Condition
-		want       apiv1alpha1.InstancePhase
+		name        string
+		generation  int64
+		conditions  []metav1.Condition
+		want        apiv1alpha1.InstancePhase
+		wantWorking bool
 	}{
 		{
-			name: "no conditions",
-			want: apiv1alpha1.Pending,
+			name:        "no conditions",
+			want:        apiv1alpha1.Pending,
+			wantWorking: true,
 		},
 		{
 			name:       "ready",
@@ -229,10 +231,11 @@ func TestFluxStatusPhases(t *testing.T) {
 			want:       apiv1alpha1.Ready,
 		},
 		{
-			name:       "ready for an older generation",
-			generation: 2,
-			conditions: []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
-			want:       apiv1alpha1.Pending,
+			name:        "ready for an older generation",
+			generation:  2,
+			conditions:  []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+			want:        apiv1alpha1.Pending,
+			wantWorking: true,
 		},
 		{
 			name: "stalled",
@@ -249,7 +252,46 @@ func TestFluxStatusPhases(t *testing.T) {
 				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, ObservedGeneration: 1},
 				{Type: meta.StalledCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1},
 			},
+			want:        apiv1alpha1.Pending,
+			wantWorking: true,
+		},
+		{
+			// helm-controller's end state after a prerequisite failure: it marks Reconciling at the start of
+			// the reconcile and doesn't remove it when it fails.
+			name: "helm-controller failure keeps reconciling but is not working",
+			conditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "ValuesError", Message: "could not resolve values"},
+				{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingReason, Message: "Fulfilling prerequisites"},
+			},
 			want: apiv1alpha1.Pending,
+		},
+		{
+			// source-controller's end state after a failed fetch: Reconciling stays, reason ProgressingWithRetry.
+			name: "source-controller fetch failure keeps reconciling but is not working",
+			conditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: sourcev1.ReadOperationFailedReason, Message: "tag not found"},
+				{Type: sourcev1.FetchFailedCondition, Status: metav1.ConditionTrue, Reason: sourcev1.ReadOperationFailedReason},
+				{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingWithRetryReason},
+			},
+			want: apiv1alpha1.Pending,
+		},
+		{
+			// helm-controller after an install failure with retries left.
+			name: "install failure with retries left is not working",
+			conditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "InstallFailed", Message: "install failed"},
+				{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingWithRetryReason},
+			},
+			want: apiv1alpha1.Pending,
+		},
+		{
+			name: "ready unknown while an action runs is working",
+			conditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: meta.ProgressingReason, Message: "Running 'upgrade' action"},
+				{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingReason},
+			},
+			want:        apiv1alpha1.Pending,
+			wantWorking: true,
 		},
 	}
 	for _, tt := range tests {
@@ -258,8 +300,12 @@ func TestFluxStatusPhases(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Generation: tt.generation},
 				Status:     helmv2.HelmReleaseStatus{Conditions: tt.conditions},
 			}
-			if got := Status(hr, apiv1alpha1.PlatformCluster).Phase; got != tt.want {
-				t.Fatalf("phase = %q, want %q", got, tt.want)
+			status := Status(hr, apiv1alpha1.PlatformCluster)
+			if status.Phase != tt.want {
+				t.Fatalf("phase = %q, want %q", status.Phase, tt.want)
+			}
+			if status.Working != tt.wantWorking {
+				t.Fatalf("working = %v, want %v", status.Working, tt.wantWorking)
 			}
 		})
 	}
@@ -280,23 +326,36 @@ func TestHelmReleaseStatus(t *testing.T) {
 		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Message: "boom"},
 		{Type: meta.StalledCondition, Status: metav1.ConditionTrue},
 	}
+	// What helm-controller leaves after an install failure with retries left, and while it runs an upgrade.
+	// A failure without stalling keeps Reconciling=True; only Ready tells busy (Unknown) from failed (False).
+	installFailed := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "InstallFailed", Message: "install failed"},
+		{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingWithRetryReason},
+	}
+	upgrading := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: meta.ProgressingReason, Message: "Running 'upgrade' action"},
+		{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingReason},
+	}
 	tests := []struct {
 		name        string
 		ociRevision string
 		conditions  []metav1.Condition
 		digest      string
 		want        apiv1alpha1.InstancePhase
+		wantWorking bool
 		wantMessage string
 	}{
 		{name: "ready for the current chart", ociRevision: currentRevision, conditions: ready, digest: currentDigest, want: apiv1alpha1.Ready},
-		{name: "ready for the previous chart", ociRevision: currentRevision, conditions: ready, digest: previousDigest, want: apiv1alpha1.Pending},
+		{name: "ready for the previous chart", ociRevision: currentRevision, conditions: ready, digest: previousDigest, want: apiv1alpha1.Pending, wantWorking: true},
 		{name: "stalled on the current chart", ociRevision: currentRevision, conditions: stalled, digest: currentDigest, want: apiv1alpha1.Failed},
-		{name: "stalled on the previous chart", ociRevision: currentRevision, conditions: stalled, digest: previousDigest, want: apiv1alpha1.Pending},
+		{name: "stalled on the previous chart", ociRevision: currentRevision, conditions: stalled, digest: previousDigest, want: apiv1alpha1.Pending, wantWorking: true},
 		{name: "OCIRepository without artifact keeps the verdict", conditions: stalled, digest: previousDigest, want: apiv1alpha1.Failed},
-		{name: "not ready", ociRevision: currentRevision, digest: currentDigest, want: apiv1alpha1.Pending},
+		{name: "not ready", ociRevision: currentRevision, digest: currentDigest, want: apiv1alpha1.Pending, wantWorking: true},
+		{name: "install failed on the current chart", ociRevision: currentRevision, conditions: installFailed, digest: currentDigest, want: apiv1alpha1.Pending, wantMessage: "install failed"},
+		{name: "upgrading to the current chart", ociRevision: currentRevision, conditions: upgrading, digest: currentDigest, want: apiv1alpha1.Pending, wantWorking: true},
 		{name: "ready for the current chart with a non-semver tag", ociRevision: "latest@sha256:current", conditions: ready, digest: "latest@sha256:current", want: apiv1alpha1.Ready},
-		{name: "ready for the previous chart with a non-semver tag", ociRevision: "latest@sha256:current", conditions: ready, digest: "latest@sha256:previous", want: apiv1alpha1.Pending},
-		{name: "stalled on the previous chart keeps Flux's message", ociRevision: currentRevision, conditions: stalledBoom, digest: previousDigest, want: apiv1alpha1.Pending, wantMessage: "boom"},
+		{name: "ready for the previous chart with a non-semver tag", ociRevision: "latest@sha256:current", conditions: ready, digest: "latest@sha256:previous", want: apiv1alpha1.Pending, wantWorking: true},
+		{name: "stalled on the previous chart keeps Flux's message", ociRevision: currentRevision, conditions: stalledBoom, digest: previousDigest, want: apiv1alpha1.Pending, wantWorking: true, wantMessage: "boom"},
 		{name: "stalled before any attempt", ociRevision: currentRevision, conditions: stalledBoom, want: apiv1alpha1.Failed, wantMessage: "boom"},
 	}
 	for _, tt := range tests {
@@ -311,6 +370,9 @@ func TestHelmReleaseStatus(t *testing.T) {
 			status := helmReleaseStatus(resources.NewManagedObject(repo, resources.ManagedObjectContext{}))(hr, apiv1alpha1.PlatformCluster)
 			if status.Phase != tt.want {
 				t.Fatalf("phase = %q, want %q", status.Phase, tt.want)
+			}
+			if status.Working != tt.wantWorking {
+				t.Fatalf("working = %v, want %v", status.Working, tt.wantWorking)
 			}
 			if !strings.Contains(status.Message, tt.wantMessage) {
 				t.Fatalf("message = %q, want it to contain %q", status.Message, tt.wantMessage)

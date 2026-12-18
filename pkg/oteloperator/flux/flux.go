@@ -195,10 +195,13 @@ func orphanUninstall() *helmv2.Uninstall {
 	return &helmv2.Uninstall{DeletionPropagation: &policy}
 }
 
-// Status indicates whether the given Flux object is terminating, pending, failed, or ready.
-// Flux stamps the generation it reconciled on each condition. Until the Ready condition carries the
-// current generation, it belongs to an older spec, so the object is pending. An object that Flux has
-// stopped retrying (Stalled=True) is failed.
+// Status indicates whether the given Flux object is terminating, pending, failed, or ready, and whether
+// Flux is still actively working on the current generation. Flux stamps the generation it reconciled on
+// each condition. Until the Ready condition carries the current generation, it belongs to an older spec, so
+// the object is pending. An object that Flux has stopped retrying (Stalled=True) is failed. Working is true
+// while Flux hasn't reached a verdict on the current generation: no Ready condition, a stale
+// observedGeneration, or Ready=Unknown (helm-controller and source-controller set Unknown while they run an
+// action). Ready=False for the current generation is a failure, so readinessResult backs off for it.
 func Status(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 	fluxObject, ok := o.(conditions.Getter)
 	if !ok {
@@ -218,6 +221,7 @@ func Status(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 	if ready := conditions.Get(fluxObject, meta.ReadyCondition); ready != nil && ready.ObservedGeneration != o.GetGeneration() {
 		return resources.Status{
 			Phase:    apiv1alpha1.Pending,
+			Working:  true,
 			Message:  "Waiting for Flux to reconcile the latest changes",
 			Location: rl,
 		}
@@ -236,8 +240,11 @@ func Status(o client.Object, rl apiv1alpha1.ResourceLocation) resources.Status {
 			Location: rl,
 		}
 	}
+	// Ready=False or Unknown for the current generation, not stalled. Only Unknown means Flux is busy.
+	// Reconciling=True can't tell busy from failed: Flux keeps it after a failed reconcile until one succeeds.
 	return resources.Status{
 		Phase:    apiv1alpha1.Pending,
+		Working:  conditions.IsUnknown(fluxObject, meta.ReadyCondition),
 		Message:  fluxStatusMessage(fluxObject, "Resource is not ready"),
 		Location: rl,
 	}
@@ -265,8 +272,10 @@ func helmReleaseStatus(ociRepo resources.ManagedObject) resources.StatusFunc {
 			return status
 		}
 		if !attemptedArtifact(release.Status.LastAttemptedRevisionDigest, repo.Status.Artifact.Revision) {
+			// The verdict belongs to an older chart; Flux still has to apply the current one, so it is working.
 			return resources.Status{
 				Phase:    apiv1alpha1.Pending,
+				Working:  true,
 				Message:  waitingForChartMessage(release),
 				Location: rl,
 			}

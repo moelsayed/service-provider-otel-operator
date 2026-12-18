@@ -57,10 +57,15 @@ import (
 const (
 	namespaceOtelOperator = "opentelemetry-operator-system"
 
-	// progressCheckInterval is how long to wait before checking the managed resources again while they are not ready.
-	// Status changes of the managed resources don't trigger a reconcile. The runtime's own requeue is
-	// ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
+	// progressCheckInterval is how long to wait before checking the managed resources again while Flux is
+	// still working on them. Status changes of the managed resources don't trigger a reconcile. The runtime's
+	// own requeue is ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
 	progressCheckInterval = 10 * time.Second
+	// failedCheckInterval replaces progressCheckInterval once every not-ready managed resource has failed on its
+	// current generation without stalling (Ready=False), e.g. a missing chart tag or a pull-secret error. Flux
+	// keeps retrying those with backoff but can't fix them by itself, so polling every 10s only adds load.
+	// 30s mirrors helm-controller's --requeue-dependency.
+	failedCheckInterval = 30 * time.Second
 	// ociRepositoryKind is the Kind of a managed OCIRepository in status.resources.
 	ociRepositoryKind = "OCIRepository"
 )
@@ -86,7 +91,7 @@ func (r *OtelOperatorReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1a
 		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
 	}
 	results, cleanerErr := mgr.Apply(ctx)
-	managedResources, resultContainsErrors := resultsToResources(ctx, results)
+	managedResources, resultContainsErrors, working := resultsToResources(ctx, results)
 	obj.Status.Resources = managedResources
 	if resultContainsErrors || cleanerErr != nil {
 		resultWithErrors := errors.New("resources contain reconcile errors")
@@ -99,12 +104,13 @@ func (r *OtelOperatorReconciler) CreateOrUpdate(ctx context.Context, obj *apiv1a
 	// Only record the version once it has actually been written to the clusters, so a
 	// failed upgrade doesn't make deletion assume resources exist under the new version's config.
 	obj.Status.InstalledVersion = kubeStackVersion.DeepCopy()
-	return readinessResult(obj, managedResources), nil
+	return readinessResult(obj, managedResources, working), nil
 }
 
 // readinessResult sets the status of the OtelOperator from its managed resources and returns when to
-// check them again.
-func readinessResult(obj *apiv1alpha1.OtelOperator, resources []apiv1alpha1.ManagedResource) ctrl.Result {
+// check them again. working reports whether Flux is still busy with any not-ready resource, as opposed to
+// all of them having failed on their current generation.
+func readinessResult(obj *apiv1alpha1.OtelOperator, resources []apiv1alpha1.ManagedResource, working bool) ctrl.Result {
 	switch {
 	case allResourcesReady(resources):
 		serviceprovider.StatusReady(obj)
@@ -118,7 +124,12 @@ func readinessResult(obj *apiv1alpha1.OtelOperator, resources []apiv1alpha1.Mana
 		return ctrl.Result{}
 	default:
 		serviceprovider.StatusProgressing(obj, "Reconciling", pendingResourcesMessage(resources))
-		return ctrl.Result{RequeueAfter: progressCheckInterval}
+		// Poll quickly only while Flux is busy with the current generation. A resource that failed
+		// without stalling waits for a fix or for Flux's next retry, so back off.
+		if working {
+			return ctrl.Result{RequeueAfter: progressCheckInterval}
+		}
+		return ctrl.Result{RequeueAfter: failedCheckInterval}
 	}
 }
 
@@ -149,7 +160,7 @@ func (r *OtelOperatorReconciler) Delete(ctx context.Context, obj *apiv1alpha1.Ot
 		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
 	}
 	results, cleanerErr := mgr.Delete(ctx)
-	managedResources, resultContainsErrors := resultsToResources(ctx, results)
+	managedResources, resultContainsErrors, _ := resultsToResources(ctx, results)
 	obj.Status.Resources = managedResources
 	if resultContainsErrors || cleanerErr != nil {
 		resultWithErrors := errors.New("resources contain reconcile errors")
@@ -370,9 +381,13 @@ func selectKubeStackVersion(requestedVersion string, pc *apiv1alpha1.ProviderCon
 	return apiv1alpha1.KubeStackVersion{}, fmt.Errorf("%w: requested opentelemetry-kube-stack version (%s) is not available", ctrlerrors.ErrInvalidUserInput, requestedVersion)
 }
 
-func resultsToResources(ctx context.Context, results []resources.Result) ([]apiv1alpha1.ManagedResource, bool) {
+// resultsToResources converts reconcile results into the status.resources list, and reports whether any
+// result carried a reconcile error and whether Flux is still busy with any resource. working is the OR of
+// Status.Working across all resources; ready, stalled and terminating resources report false.
+func resultsToResources(ctx context.Context, results []resources.Result) ([]apiv1alpha1.ManagedResource, bool, bool) {
 	l := log.FromContext(ctx)
 	containsError := false
+	working := false
 	resources := make([]apiv1alpha1.ManagedResource, 0, len(results))
 	for _, res := range results {
 		obj := res.Object.GetObject()
@@ -387,12 +402,15 @@ func resultsToResources(ctx context.Context, results []resources.Result) ([]apiv
 			Message:  status.Message,
 			Location: status.Location,
 		})
+		if status.Working {
+			working = true
+		}
 		if res.Error != nil {
 			containsError = true
 			l.Error(res.Error, "objectID", objectutils.ObjectID(obj))
 		}
 	}
-	return resources, containsError
+	return resources, containsError, working
 }
 
 func nilIfEmptyString(str string) *string {
